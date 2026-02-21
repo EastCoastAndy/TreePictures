@@ -6,7 +6,7 @@ from datetime import datetime
 import shutil
 from pathlib import Path
 import tkinter as tk
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, ttk
 from PIL import Image, ImageTk
 import imagehash
 import piexif
@@ -163,12 +163,14 @@ def calculate_image_hash(image_path, hash_type='phash'):
         return None
 
 
-def scan_folder(folder_path):
+def scan_folder(folder_path, progress_callback=None):
     """
     Scan a folder for valid image/video files and return an attributes dictionary.
 
     Args:
         folder_path (str): Absolute path to the folder.
+        progress_callback (callable | None): Called as progress_callback(current, total)
+            after each file is processed.
 
     Returns:
         dict: { filename: { 'name_match', 'hash', 'date', 'size', 'resolution', 'path' } }
@@ -179,13 +181,16 @@ def scan_folder(folder_path):
     except OSError:
         return result
 
-    for filename in entries:
+    valid_files = [
+        f for f in entries
+        if not os.path.isdir(os.path.join(folder_path, f))
+        and Path(f).suffix.lstrip('.').lower() in ValidImages
+    ]
+
+    total = len(valid_files)
+    for idx, filename in enumerate(valid_files, 1):
         full_path = os.path.join(folder_path, filename)
-        if os.path.isdir(full_path):
-            continue
         ext = Path(filename).suffix.lstrip('.').lower()
-        if ext not in ValidImages:
-            continue
 
         img_hash   = calculate_image_hash(full_path)
         date_taken = GetDate(folder_path, filename)
@@ -207,6 +212,9 @@ def scan_folder(folder_path):
             'resolution': resolution,
             'path':       full_path,
         }
+
+        if progress_callback:
+            progress_callback(idx, total)
 
     return result
 
@@ -288,7 +296,7 @@ def format_attributes(attrs, filename):
         f"Date:       {date}\n"
         f"Size:       {size_mb:.1f} MB\n"
         f"Resolution: {res}\n"
-        f"Name match: {nm}"
+        f"Image match:{nm}"
     )
 
 
@@ -321,54 +329,102 @@ class DupPicturesApp:
     def _build_folder_selection_ui(self):
         """Build the initial folder-selection screen."""
         self._folder_frame = tk.Frame(self.root, padx=20, pady=20)
-        self._folder_frame.pack(expand=True)
+        self._folder_frame.pack(fill='x')  # pin to top; fill width so path column is visible
 
-        # Source row
-        src_btn = tk.Button(self._folder_frame, text="Select Source Folder",
-                            width=22, command=self._select_source)
-        src_btn.grid(row=0, column=0, padx=8, pady=8, sticky='w')
-        self._src_label = tk.Label(self._folder_frame, text="Source: (not selected)",
-                                   anchor='w', width=60, fg='grey')
-        self._src_label.grid(row=0, column=1, padx=8, pady=8, sticky='w')
+        # Guarantee enough row height for path text on all DPI settings
+        self._folder_frame.grid_rowconfigure(0, minsize=38)
+        self._folder_frame.grid_rowconfigure(1, minsize=38)
+        # Column 0 stays wide after button removal; column 1 expands to fill window
+        self._folder_frame.grid_columnconfigure(0, minsize=190)
+        self._folder_frame.grid_columnconfigure(1, weight=1)
 
-        # Destination row
-        dst_btn = tk.Button(self._folder_frame, text="Select Destination Folder",
-                            width=22, command=self._select_destination)
-        dst_btn.grid(row=1, column=0, padx=8, pady=8, sticky='w')
-        self._dst_label = tk.Label(self._folder_frame, text="Dest:   (not selected)",
-                                   anchor='w', width=60, fg='grey')
-        self._dst_label.grid(row=1, column=1, padx=8, pady=8, sticky='w')
+        # Source row — button shown first; pre-built static label swaps in after selection
+        self._src_btn = tk.Button(self._folder_frame, text="Select Source Folder",
+                                  width=22, command=self._select_source)
+        self._src_btn.grid(row=0, column=0, padx=8, pady=6, sticky='w')
 
-        # Compare button
-        self._compare_btn = tk.Button(self._folder_frame, text="Compare Images",
-                                      width=18, font=('Arial', 11, 'bold'),
-                                      command=self._on_compare)
-        self._compare_btn.grid(row=2, column=0, columnspan=2, pady=20)
+        self._src_static = tk.Label(self._folder_frame, text="Source:",
+                                    font=('Arial', 12, 'bold'), anchor='w')
+        self._src_static.grid(row=0, column=0, padx=8, pady=6, sticky='w')
+        self._src_static.grid_remove()   # hidden until folder is chosen
+
+        self._src_var   = tk.StringVar(value="(not selected)")
+        self._src_label = tk.Entry(self._folder_frame, textvariable=self._src_var,
+                                   state='readonly', font=('Arial', 12, 'bold'), fg='grey',
+                                   readonlybackground=self._folder_frame.cget('bg'),
+                                   relief='flat')
+        self._src_label.grid(row=0, column=1, padx=8, pady=6, sticky='ew')
+
+        # Destination row — same pattern
+        self._dst_btn = tk.Button(self._folder_frame, text="Select Destination Folder",
+                                  width=22, command=self._select_destination)
+        self._dst_btn.grid(row=1, column=0, padx=8, pady=6, sticky='w')
+
+        self._dst_static = tk.Label(self._folder_frame, text="Destination:",
+                                    font=('Arial', 12, 'bold'), anchor='w')
+        self._dst_static.grid(row=1, column=0, padx=8, pady=6, sticky='w')
+        self._dst_static.grid_remove()   # hidden until folder is chosen
+
+        self._dst_var   = tk.StringVar(value="(not selected)")
+        self._dst_label = tk.Entry(self._folder_frame, textvariable=self._dst_var,
+                                   state='readonly', font=('Arial', 12, 'bold'), fg='grey',
+                                   readonlybackground=self._folder_frame.cget('bg'),
+                                   relief='flat')
+        self._dst_label.grid(row=1, column=1, padx=8, pady=6, sticky='ew')
+
+        # Processing message (replaces the old Compare button)
+        self._process_label = tk.Label(self._folder_frame, text='',
+                                       font=('Arial', 13, 'bold'), fg='navy')
+        self._process_label.grid(row=2, column=0, columnspan=2, pady=(20, 4))
 
         # Status label (scanning progress)
-        self._status_label = tk.Label(self._folder_frame, text='', fg='blue')
-        self._status_label.grid(row=3, column=0, columnspan=2)
+        self._status_label = tk.Label(self._folder_frame, text='', fg='blue',
+                                      font=('Arial', 12, 'bold'))
+        self._status_label.grid(row=3, column=0, columnspan=2, pady=(0, 6))
+
+        # Progress bar (hidden until scanning starts)
+        self._progress_bar = ttk.Progressbar(self._folder_frame, orient='horizontal',
+                                             mode='determinate', length=400)
+        self._progress_bar.grid(row=4, column=0, columnspan=2, pady=(20, 0), sticky='ew')
+        self._progress_bar.grid_remove()
+
+        # Space savings label (shown after scan completes)
+        self._savings_label = tk.Label(self._folder_frame, text='', fg='dark green',
+                                       font=('Arial', 10, 'bold'))
+        self._savings_label.grid(row=5, column=0, columnspan=2)
 
     def _select_source(self):
         path = filedialog.askdirectory(title="Select Source Folder")
         if path:
             self.src_folder = path
-            self._src_label.config(text=f"Source: {path}", fg='black')
+            self._src_btn.grid_remove()
+            self._src_static.grid(row=0, column=0, padx=8, pady=6, sticky='w')
+            self._src_var.set(path)
+            self._src_label.config(fg='black')
+            self.root.update_idletasks()
+            if self.dst_folder:
+                self._start_processing()
 
     def _select_destination(self):
         path = filedialog.askdirectory(title="Select Destination Folder")
         if path:
             self.dst_folder = path
-            self._dst_label.config(text=f"Dest:   {path}", fg='black')
+            self._dst_btn.grid_remove()
+            self._dst_static.grid(row=1, column=0, padx=8, pady=6, sticky='w')
+            self._dst_var.set(path)
+            self._dst_label.config(fg='black')
+            self.root.update_idletasks()
+            if self.src_folder:
+                self._start_processing()
+
+    def _start_processing(self):
+        """Show the processing message and schedule the comparison."""
+        self._process_label.config(text="Processing source and destination folders…")
+        self.root.update_idletasks()
+        self.root.after(50, self._on_compare)
 
     def _on_compare(self):
-        """Validate folders, scan both, find matches, then switch to results view."""
-        if not self.src_folder:
-            messagebox.showerror("Missing Folder", "Please select a source folder.")
-            return
-        if not self.dst_folder:
-            messagebox.showerror("Missing Folder", "Please select a destination folder.")
-            return
+        """Scan both folders, find matches, then switch to results view."""
         if not os.path.isdir(self.src_folder):
             messagebox.showerror("Invalid Folder", f"Source folder does not exist:\n{self.src_folder}")
             return
@@ -376,18 +432,39 @@ class DupPicturesApp:
             messagebox.showerror("Invalid Folder", f"Destination folder does not exist:\n{self.dst_folder}")
             return
 
-        self._compare_btn.config(state='disabled')
-        self._status_label.config(text="Scanning source folder…")
+        self._process_label.config(text='')
+        self._savings_label.config(text='')
+        self._progress_bar['value'] = 0
+        self._progress_bar.grid(row=4, column=0, columnspan=2, pady=(20, 0), sticky='ew')
         self.root.update_idletasks()
 
-        self.src_dict = scan_folder(self.src_folder)
+        def src_progress(current, total):
+            self._progress_bar['maximum'] = total
+            self._progress_bar['value']   = current
+            self._status_label.config(
+                text=f"Scanning source folder… {current}/{total} files")
+            self.root.update_idletasks()
 
-        self._status_label.config(text="Scanning destination folder…")
+        self.src_dict = scan_folder(self.src_folder, progress_callback=src_progress)
+        src_count = len(self.src_dict)
+
+        self._status_label.config(
+            text=f"Found {src_count} image(s) in source.  Scanning destination folder…")
+        self._progress_bar['value'] = 0
         self.root.update_idletasks()
 
-        self.dst_dict = scan_folder(self.dst_folder)
+        def dst_progress(current, total):
+            self._progress_bar['maximum'] = total
+            self._progress_bar['value']   = current
+            self._status_label.config(
+                text=f"Scanning destination folder… {current}/{total} files")
+            self.root.update_idletasks()
+
+        self.dst_dict = scan_folder(self.dst_folder, progress_callback=dst_progress)
+        dst_count = len(self.dst_dict)
 
         self._status_label.config(text="Finding matches…")
+        self._progress_bar['value'] = 0
         self.root.update_idletasks()
 
         self.match_dict, self.src_dict, self.dst_dict = find_matches(
@@ -396,9 +473,21 @@ class DupPicturesApp:
         if not self.match_dict:
             messagebox.showinfo("No Matches",
                                 "No duplicate images were found between the selected folders.")
-            self._compare_btn.config(state='normal')
-            self._status_label.config(text='')
+            self._process_label.config(text='')
+            self._status_label.config(
+                text=f"Source: {src_count} image(s)  |  Destination: {dst_count} image(s)")
+            self._progress_bar.grid_remove()
             return
+
+        # Compute potential space savings (sum of matched source file sizes)
+        savings_bytes = sum(self.src_dict[n]['size'] for n in self.match_dict)
+        savings_mb    = savings_bytes / (1024 * 1024)
+        self._savings_label.config(
+            text=f"Source: {src_count} image(s)  |  Destination: {dst_count} image(s)  "
+                 f"|  {len(self.match_dict)} match(es) found  |  "
+                 f"Potential savings: {savings_mb:.1f} MB")
+        self._progress_bar.grid_remove()
+        self.root.update_idletasks()
 
         # Transition to results view
         self._folder_frame.destroy()
@@ -414,6 +503,26 @@ class DupPicturesApp:
         outer = tk.Frame(self.root)
         outer.pack(fill='both', expand=True)
 
+        # Summary bar at the top
+        savings_bytes = sum(self.src_dict[n]['size'] for n in self.match_dict)
+        savings_mb    = savings_bytes / (1024 * 1024)
+        summary_text  = (
+            f"Source: {len(self.src_dict)} image(s)   |   "
+            f"Destination: {len(self.dst_dict)} image(s)   |   "
+            f"Matches: {len(self.match_dict)}   |   "
+            f"Potential savings: {savings_mb:.1f} MB"
+        )
+        src_name = os.path.basename(self.src_folder)
+        dst_name = os.path.basename(self.dst_folder)
+        folder_text = f"Source folder: {src_name}     \u2192     Destination folder: {dst_name}"
+
+        summary_frame = tk.Frame(outer, bg='#dff0d8', pady=6)
+        summary_frame.pack(side='top', fill='x')
+        tk.Label(summary_frame, text=summary_text, bg='#dff0d8',
+                 font=('Arial', 10, 'bold')).pack()
+        tk.Label(summary_frame, text=folder_text, bg='#dff0d8',
+                 font=('Arial', 9)).pack(pady=(0, 2))
+
         # Button bar at the bottom (packed first so it stays fixed)
         btn_frame = tk.Frame(outer, pady=8)
         btn_frame.pack(side='bottom', fill='x')
@@ -426,6 +535,9 @@ class DupPicturesApp:
                                command=self._on_cancel)
         move_btn.pack(side='left',  padx=40)
         cancel_btn.pack(side='right', padx=40)
+        tk.Label(btn_frame,
+                 text="Checked source images will be moved to the destination folder.",
+                 font=('Arial', 11), fg='grey').pack(side='top', pady=(6, 0))
 
         # Scrollable area
         scroll_outer = tk.Frame(outer)
@@ -517,8 +629,8 @@ class DupPicturesApp:
                  justify='left', font=('Courier', 9), anchor='w').pack(
                      fill='x', padx=4, pady=2)
 
-        # Checkbox (pre-checked)
-        var = tk.BooleanVar(value=True)
+        # Checkbox (unchecked by default)
+        var = tk.BooleanVar(value=False)
         self.checkbox_vars[src_name] = var
         tk.Checkbutton(center, variable=var).pack(expand=True, pady=20)
 
