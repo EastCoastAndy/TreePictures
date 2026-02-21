@@ -9,6 +9,10 @@ dist/
 build/
 .eggs/
 
+# Chat/session logs (not committed)
+*-chat.txt
+logs/
+
 # Virtual environments
 venv/
 .venv/
