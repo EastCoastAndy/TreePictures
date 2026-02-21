@@ -9,64 +9,131 @@ For each subfolder:
     "section name"; files are grouped and counted per section.
 
 Output is indented 4 spaces per level below the Top Level Directory (TLD).
+Save options: Excel (.xlsx, preferred) or CSV (.csv).
+
+Requires openpyxl for Excel export:  pip install openpyxl
 """
 
-import os
 from collections import defaultdict
 from pathlib import Path
+import csv
 import tkinter as tk
 from tkinter import filedialog, scrolledtext, messagebox
+
+try:
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill
+    EXCEL_AVAILABLE = True
+except ImportError:
+    EXCEL_AVAILABLE = False
 
 VALID_EXTENSIONS = {'.jpg', '.tiff', '.heic', '.mov', '.mp4', '.png'}
 
 
 # ---------------------------------------------------------------------------
-# Core scan logic
+# Core scan logic — returns structured data, not formatted text
 # ---------------------------------------------------------------------------
 
 def scan_directory(path: Path, level: int = 0) -> list:
-    """Recursively scan *path* and return a list of formatted output lines."""
-    indent = '    ' * level
-    lines = []
+    """Recursively scan *path* and return a list of entry dicts.
 
-    # Separate image files from subdirectories
+    Each dict has:
+        level  : int   — depth below TLD (0 = TLD)
+        name   : str   — folder or section name
+        count  : int   — number of image files (0 if folder has only sections)
+        kind   : str   — 'folder' or 'section'
+    """
+    entries = []
     no_hyphen_count = 0
     sections = defaultdict(int)
     subdirs = []
 
     try:
-        entries = sorted(path.iterdir(), key=lambda e: e.name.lower())
+        items = sorted(path.iterdir(), key=lambda e: e.name.lower())
     except PermissionError:
-        return [f'{indent}{path.name}  [permission denied]']
+        return [{'level': level, 'name': f'{path.name} [permission denied]',
+                 'count': 0, 'kind': 'folder'}]
 
-    for entry in entries:
-        if entry.is_file() and entry.suffix.lower() in VALID_EXTENSIONS:
-            stem = entry.stem
+    for item in items:
+        if item.is_file() and item.suffix.lower() in VALID_EXTENSIONS:
+            stem = item.stem
             if '-' in stem:
-                prefix = stem.split('-')[0]
-                sections[prefix] += 1
+                sections[stem.split('-')[0]] += 1
             else:
                 no_hyphen_count += 1
-        elif entry.is_dir():
-            subdirs.append(entry)
+        elif item.is_dir():
+            subdirs.append(item)
 
-    # Build the line for this directory
-    count_label = f'  ({no_hyphen_count} images)' if no_hyphen_count else ''
-    if level == 0:
-        lines.append(f'{path.name}{count_label}')
-    else:
-        lines.append(f'{indent}{path.name}{count_label}')
+    entries.append({'level': level, 'name': path.name,
+                    'count': no_hyphen_count, 'kind': 'folder'})
 
-    # List sections (prefixed-filename groups) indented one extra level
-    section_indent = '    ' * (level + 1)
     for section in sorted(sections):
-        lines.append(f'{section_indent}{section}  ({sections[section]} images)')
+        entries.append({'level': level + 1, 'name': section,
+                        'count': sections[section], 'kind': 'section'})
 
-    # Recurse into subdirectories
     for subdir in subdirs:
-        lines.extend(scan_directory(subdir, level + 1))
+        entries.extend(scan_directory(subdir, level + 1))
 
-    return lines
+    return entries
+
+
+# ---------------------------------------------------------------------------
+# Formatting helpers
+# ---------------------------------------------------------------------------
+
+def entries_to_text(entries: list) -> str:
+    """Convert structured entries to the indented text display."""
+    lines = []
+    for e in entries:
+        indent = '    ' * e['level']
+        count_label = f'  ({e["count"]} images)' if e['count'] else ''
+        lines.append(f'{indent}{e["name"]}{count_label}')
+    return '\n'.join(lines)
+
+
+def save_as_excel(entries: list, file_path: str):
+    """Write entries to an Excel workbook with basic formatting."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = 'Tree'
+
+    # Header row
+    header_fill = PatternFill(fill_type='solid', fgColor='4472C4')
+    header_font = Font(bold=True, color='FFFFFF')
+    for col, heading in enumerate(['Level', 'Name', 'Images', 'Type'], start=1):
+        cell = ws.cell(row=1, column=col, value=heading)
+        cell.fill = header_fill
+        cell.font = header_font
+
+    # Data rows
+    for row_num, e in enumerate(entries, start=2):
+        indent = '    ' * e['level']
+        ws.cell(row=row_num, column=1, value=e['level'])
+        ws.cell(row=row_num, column=2, value=f"{indent}{e['name']}")
+        ws.cell(row=row_num, column=3, value=e['count'] if e['count'] else '')
+        ws.cell(row=row_num, column=4, value=e['kind'])
+        # Dim section rows slightly
+        if e['kind'] == 'section':
+            for col in range(1, 5):
+                ws.cell(row=row_num, column=col).font = Font(color='595959')
+
+    # Column widths
+    ws.column_dimensions['A'].width = 8
+    ws.column_dimensions['B'].width = 50
+    ws.column_dimensions['C'].width = 14
+    ws.column_dimensions['D'].width = 10
+
+    wb.save(file_path)
+
+
+def save_as_csv(entries: list, file_path: str):
+    """Write entries to a CSV file."""
+    with open(file_path, 'w', newline='', encoding='utf-8') as f:
+        writer = csv.writer(f)
+        writer.writerow(['Level', 'Name', 'Images', 'Type'])
+        for e in entries:
+            writer.writerow([e['level'], e['name'],
+                             e['count'] if e['count'] else '', e['kind']])
 
 
 # ---------------------------------------------------------------------------
@@ -78,6 +145,7 @@ class TreePicturesApp(tk.Tk):
         super().__init__()
         self.title('TreePictures')
         self.minsize(640, 480)
+        self._entries = []
         self._build_ui()
 
     def _build_ui(self):
@@ -103,8 +171,10 @@ class TreePicturesApp(tk.Tk):
         bottom = tk.Frame(self, padx=8, pady=6)
         bottom.pack(fill='x')
 
-        tk.Button(bottom, text='Save Output', command=self._save_output,
+        tk.Button(bottom, text='Save as Text', command=self._save_text,
                   width=14).pack(side='left')
+        tk.Button(bottom, text='Save as Spreadsheet', command=self._save_spreadsheet,
+                  width=20).pack(side='left', padx=(6, 0))
 
         self.status_var = tk.StringVar(value='')
         tk.Label(bottom, textvariable=self.status_var,
@@ -119,29 +189,63 @@ class TreePicturesApp(tk.Tk):
         self.status_var.set('Scanning…')
         self.update_idletasks()
 
-        lines = scan_directory(path)
-        text = '\n'.join(lines)
+        self._entries = scan_directory(path)
+        text = entries_to_text(self._entries)
 
         self.output.configure(state='normal')
         self.output.delete('1.0', 'end')
         self.output.insert('end', text)
         self.output.configure(state='disabled')
 
-        self.status_var.set(f'Done — {len(lines)} entries listed.')
+        self.status_var.set(f'Done — {len(self._entries)} entries listed.')
 
-    def _save_output(self):
-        text = self.output.get('1.0', 'end').strip()
-        if not text:
+    def _save_text(self):
+        if not self._entries:
             messagebox.showinfo('Nothing to save', 'Run a scan first.')
             return
         file_path = filedialog.asksaveasfilename(
-            title='Save tree output',
+            title='Save as text',
             defaultextension='.txt',
             filetypes=[('Text files', '*.txt'), ('All files', '*.*')]
         )
         if file_path:
-            Path(file_path).write_text(text, encoding='utf-8')
+            Path(file_path).write_text(entries_to_text(self._entries), encoding='utf-8')
             self.status_var.set(f'Saved → {file_path}')
+
+    def _save_spreadsheet(self):
+        if not self._entries:
+            messagebox.showinfo('Nothing to save', 'Run a scan first.')
+            return
+
+        if EXCEL_AVAILABLE:
+            filetypes = [('Excel workbook', '*.xlsx'), ('CSV file', '*.csv'),
+                         ('All files', '*.*')]
+            default_ext = '.xlsx'
+        else:
+            filetypes = [('CSV file', '*.csv'), ('All files', '*.*')]
+            default_ext = '.csv'
+
+        file_path = filedialog.asksaveasfilename(
+            title='Save as spreadsheet',
+            defaultextension=default_ext,
+            filetypes=filetypes
+        )
+        if not file_path:
+            return
+
+        if file_path.lower().endswith('.xlsx'):
+            if EXCEL_AVAILABLE:
+                save_as_excel(self._entries, file_path)
+            else:
+                messagebox.showerror(
+                    'openpyxl not installed',
+                    'Install it with:  pip install openpyxl\n\nSaving as CSV instead.')
+                file_path = file_path[:-5] + '.csv'
+                save_as_csv(self._entries, file_path)
+        else:
+            save_as_csv(self._entries, file_path)
+
+        self.status_var.set(f'Saved → {file_path}')
 
 
 # ---------------------------------------------------------------------------
